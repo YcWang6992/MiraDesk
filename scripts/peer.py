@@ -24,6 +24,11 @@ else:
 
 WIN_CMD_UTF16_LIMIT = 32767
 IDLE_STATES = {"RUN_STATE_IDLE"}
+WIRE_EFFICIENCY_CONTRACT = (
+    "跨端通信契约：大表/明细（超过约20行）或长代码请直接用脚本/文件落盘到工作区已有产物目录，"
+    "正文仅回一句话结论、会改变决策的编号要点（附文件/行号/指标坐标）、落盘路径与待拍板项；"
+    "不重复已有背景，不在对话正文里逐行手抄整张原始大表。"
+)
 
 
 def codex_home():
@@ -1068,6 +1073,21 @@ def run_list_cli(argv):
 # Main Dispatch
 # ---------------------------------------------------------------------------
 
+def build_prompt(raw_prompt, *, goal=None, skill=None, peer="codex", filenames=(), attachments=()):
+    if goal:
+        prompt = f"共同目标：{goal}\n\n本轮任务：{raw_prompt}\n完成这项分工后直接回复发起方。\n{WIRE_EFFICIENCY_CONTRACT}"
+    else:
+        prompt = f"{raw_prompt}\n\n{WIRE_EFFICIENCY_CONTRACT}"
+    if skill:
+        invocation = "/" if peer == "agy" else "$"
+        prompt = f"{invocation}{skill} {prompt}"
+    if filenames:
+        prompt += "\n\nRead these files in the shared workspace:\n" + "\n".join(filenames)
+    if attachments:
+        prompt += "\n\nAttached text files (JSON):\n" + json.dumps(attachments, ensure_ascii=False)
+    return prompt
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "list":
         run_list_cli(sys.argv[2:])
@@ -1095,6 +1115,7 @@ def main():
     parser.add_argument("--goal", help="Shared outcome agreed for this task")
     parser.add_argument("--skill", help="Invoke a skill by its name in the receiving CLI")
     parser.add_argument("--agent", help="Select an installed Antigravity agent (CLI mode)")
+    parser.add_argument("--reply-file", type=Path, help="Optional path to save the raw UTF-8 peer reply text")
     parser.add_argument("--start-timeout", type=int, default=30, help="Seconds to wait for queued Desktop turn to start (default: 30)")
     parser.add_argument("--timeout", type=int, default=0, help="Seconds to wait for Desktop turn completion (0 = unlimited)")
     args = parser.parse_args()
@@ -1114,14 +1135,15 @@ def main():
     workspace = args.workspace.resolve(strict=True)
     if not workspace.is_dir():
         parser.error("workspace must be a directory")
-    prompt = args.message if args.message is not None else sys.stdin.buffer.read().decode("utf-8-sig")
-    if not prompt.strip():
+    reply_file = None
+    if args.reply_file is not None:
+        reply_file = args.reply_file if args.reply_file.is_absolute() else (workspace / args.reply_file)
+        reply_file = reply_file.resolve(strict=False)
+        if reply_file.exists() and reply_file.is_dir():
+            parser.error(f"--reply-file must be a file path, not a directory: {args.reply_file}")
+    raw_prompt = args.message if args.message is not None else sys.stdin.buffer.read().decode("utf-8-sig")
+    if not raw_prompt.strip():
         parser.error("provide a message")
-    if args.goal:
-        prompt = f"共同目标：{args.goal}\n\n本轮任务：{prompt}\n完成这项分工后直接回复发起方。"
-    if args.skill:
-        invocation = "/" if args.peer == "agy" else "$"
-        prompt = f"{invocation}{args.skill} {prompt}"
 
     filenames = []
     for path in args.file:
@@ -1129,15 +1151,19 @@ def main():
         if not resolved.is_file() or not resolved.is_relative_to(workspace):
             parser.error(f"file must be inside the shared workspace: {path}")
         filenames.append(resolved.relative_to(workspace).as_posix())
-    if filenames:
-        prompt += "\n\nRead these files in the shared workspace:\n" + "\n".join(filenames)
-    if args.attach_text:
-        attachments = []
-        for path in args.attach_text:
-            source = (workspace / path).resolve(strict=True)
-            name = source.relative_to(workspace).as_posix() if source.is_relative_to(workspace) else source.name
-            attachments.append({"name": name, "text": source.read_text(encoding="utf-8-sig")})
-        prompt += "\n\nAttached text files (JSON):\n" + json.dumps(attachments, ensure_ascii=False)
+    attachments = []
+    for path in args.attach_text:
+        source = (workspace / path).resolve(strict=True)
+        name = source.relative_to(workspace).as_posix() if source.is_relative_to(workspace) else source.name
+        attachments.append({"name": name, "text": source.read_text(encoding="utf-8-sig")})
+    prompt = build_prompt(
+        raw_prompt,
+        goal=args.goal,
+        skill=args.skill,
+        peer=args.peer,
+        filenames=filenames,
+        attachments=attachments,
+    )
 
     if args.peer == "agy":
         result = None
@@ -1211,6 +1237,10 @@ def main():
         raise ValueError(f"Unexpected reply session {actual}. Check before continuing.")
     if args.skill:
         result["requested_skill"] = args.skill
+    if reply_file is not None:
+        reply_file.parent.mkdir(parents=True, exist_ok=True)
+        reply_file.write_text(result.get("reply") or "", encoding="utf-8")
+        result["reply_file"] = str(reply_file)
     sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
